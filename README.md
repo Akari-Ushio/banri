@@ -1,0 +1,70 @@
+# 番之理 Banri
+
+自托管的追番下载助手。订阅 RSS，按 Bangumi（bgm.tv）条目认番、对集数，推给 qBittorrent 下载，再改名整理进 Jellyfin 等媒体库；改名入库不影响 qBittorrent 做种。
+
+## 设计取舍
+
+- **以 Bangumi 条目为准**：每一季对应 bgm.tv 上的一个条目，季度归属看条目，不靠标题推断；字幕组换了标题写法，也还是同一个条目。
+- **集数跟 bgm.tv 一致**：连续编号和每季重编都换算成 bgm.tv 上的编号；.5 集、第 0 集按 Bangumi 的实际归类处理。
+- **过滤用勾选**：分辨率、合集、先行版等条件在网页上勾选，不用写正则；`v2` 这类修正版照常接收。
+- **出问题主动告知**：自带健康检查和通知。
+- **核心优先**：订阅、识别、集数、入库、保种这条主链路先做扎实，功能保持克制。
+
+## 订阅来源
+
+- Mikan「我的番组」聚合 RSS
+- 其他站点的 RSS：在设置里给 RSS 指定对应的 bgm.tv 条目链接；描述里自带 bgm.tv 链接的会自动识别
+
+## 编译
+
+需要 Rust（stable）。
+
+```sh
+cargo build --release
+cargo test --locked
+```
+
+## 运行
+
+```sh
+banri serve --data /path/to/data --listen 0.0.0.0:7893 --interval 15
+```
+
+数据目录也可以用环境变量 `BANRI_DATA` 指定。打开 `http://<主机>:7893/` 在网页上配置 qBittorrent 地址、订阅和媒体库路径。qBittorrent 地址留空时为模拟推送：只算改名方案，不碰 qB。
+
+### Docker
+
+现成镜像在 Docker Hub（`akariushio/banri`，linux/amd64）：
+
+```sh
+docker run -d --name banri --restart unless-stopped \
+  -p 7893:7893 \
+  -v /path/to/banri-data:/data \
+  -v /mnt/media/Anime:/media/Anime \
+  akariushio/banri:latest
+```
+
+第二个 `-v` 挂媒体库；qBittorrent 看到的路径和容器里不同时，在设置页填「qB 里的媒体库路径」。`latest` 跟随最新正式版，`v1.11.0` 这类 tag 锁定版本。docker-compose 写法见 [docker/DockerHub简介.md](docker/DockerHub简介.md)。
+
+自己打镜像：`docker/Dockerfile` 只打包一个静态编译的程序。`docker/build.sh` 在本机用 musl 目标编译后，通过 ssh 传到 Docker 主机上打镜像：
+
+```sh
+docker/build.sh user@docker-host
+```
+
+也可以把默认目标写进 `docker/build.local`（不进版本库）：
+
+```sh
+BANRI_HOST=root@docker-host
+SSH_KEY=$HOME/.ssh/id_ed25519
+```
+
+镜像默认时区为 Asia/Tokyo，数据卷 `/data`，端口 7893。
+
+维护者构建并发布到 Docker Hub（`akariushio/banri`）的流程见 [docker/发布镜像.md](docker/发布镜像.md)。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。依赖的第三方 crate 各自的许可见其源码包。
+
+本工具只负责整理你自己订阅的 RSS 与下载任务，不提供、不托管任何内容；请遵守所在地法律和各站点的使用规约。

@@ -1,0 +1,32 @@
+# 原始标题<Tab>期望集数（例如 02、07.5、01-12；- 表示没有明确编号）
+# 行首 ! 表示当前已知偏差；只报告，修好后去掉 !。
+
+# docs/同类踩坑.md §4.8：取对应 issue 中的原标题，不含链接或本地路径。
+# AB#734：1080 和 v2 都不是集数。
+[BML] 终末列车寻往何方 Shuumatsu Torein Dokoe Iku [02][1080][HEVC 10bit][CHS&CHT][v2].mkv	02
+# BGmi#261、BGmi#117：片名里的 86 和 III 都不是集数。
+[Lilith-Raws] 86 - Eighty Six - 01 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4	01
+[Sakurato.sub] Toaru Majutsu no Index III[01][GB][720P]	01
+# ani#551：FIN 结尾的明确集数，目前未识别。
+![星空字幕组][彻夜之歌 第二季 / Yofukashi no Uta S2][12 FIN][简日双语][1080P][WEBrip][MP4]（急招校对、后期）	12
+# AB#704：小数集不能取整。
+[ANi] 我獨自升級 - 07.5 [1080P][Baha][WEB-DL][AAC AVC][CHT]	07.5
+# AB#800：01Pre 带明确集数，目前未识别。
+![KitaujiSub] Shikanoko Nokonoko Koshitantan [01Pre][WebRip][HEVC_AAC][CHS_JP].mp4	01
+# AB#355：PROLOGUE 没写编号，保留空结果，不能从词义猜成第 0 集。
+[Nekomoe kissaten][Mobile Suit Gundam THE WITCH FROM MERCURY PROLOGUE][1080p][JPSC].mp4	-
+# AB#1108、AB#636：这里仅断言集数，不断言季号。
+[ANi] Clevatess Ⅱ－魔獸之王與虛假的勇者傳承－ - 05 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4	05
+[LoliHouse] Kage no Jitsuryokusha ni Naritakute! S2 - 08 [WebRip 1080p HEVC-10bit AAC SRTx2].mkv	08
+# Openlist-Ani#47：四位数以及中文前后缀。
+[银色子弹字幕组][名侦探柯南][第1148集 侦探团和两位带队人（前篇）][V2][WEBRIP][简繁日多语MKV][1080P]	1148
+
+# src/parse.rs 原有单测中的标题。
+[喵萌奶茶屋&LoliHouse] 乱马 1/2 2024年版 / Ranma ½ / Ranma 1/2 (2024) - 31 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]	31
+【喵萌奶茶屋】★10月新番★[药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto][55][1080p][简日双语]	55
+[Nix-Raws] 重生者的魔法一定要特别 第二季 / 帰还者の魔法は特别です 第2期 / Kikansha no Mahou wa Tokubetsu desu S02E06 [CR WEB-DL 1080p AVC AAC][简繁内封]	06
+[ANi]  鸭乃桥论的禁忌推理 - 09 [1080P][Baha][WEB-DL][AAC AVC][CHT][V2][MP4]	09
+【豌豆字幕组】[关于我转生变成史莱姆这档事 第四季 / Tensei Shitara Slime Datta Ken S4][01(73)][简体][1080P][MP4]	01
+[LoliHouse] 关于我转生变成史莱姆这档事 第三季 / Tensei Shitara Slime Datta Ken 3rd Season - 00(48.5) [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]	00
+【今晚月色真美】[青之箱 第二季 / アオのハコ Season 2 / Ao no Hako (2026)][26][WebRip][1080P][AVC-8bit][AAC][简日内嵌]	26
+[DBD-Raws][败犬女主太多了！/Make Heroine ga Oosugiru!][01-02TV+特典映像][BOX1][1080P][BDRip][HEVC-10bit][FLACx2][MKV]	01-02
