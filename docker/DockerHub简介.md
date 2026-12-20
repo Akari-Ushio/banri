@@ -2,6 +2,8 @@
 
 自托管追番下载助手：订阅 Mikan 等 RSS，按 Bangumi（bgm.tv）条目认番、对齐集数，推给 qBittorrent 下载，再自动改名整理进 Jellyfin 等媒体库——改名入库不破坏做种。
 
+源码：<https://github.com/Akari-Ushio/banri> · 同系列全部工具：<https://akari-ushio.github.io/ai-dagong/>
+
 ```sh
 docker run -d --name banri --restart unless-stopped \
   -p 7893:7893 \
