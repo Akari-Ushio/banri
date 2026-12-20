@@ -151,6 +151,19 @@ jobs:
           grep -q 'linux/amd64' manifest.txt
           grep -q 'linux/arm64' manifest.txt
 
+      - name: 核对各架构镜像里的程序架构
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          for pair in amd64:x86-64 arm64:aarch64; do
+            arch=${pair%%:*}; want=${pair#*:}
+            docker pull -q --platform "linux/$arch" "$IMAGE:$TAG" > /dev/null
+            cid=$(docker create --platform "linux/$arch" "$IMAGE:$TAG")
+            docker cp "$cid:/usr/local/bin/banri" "banri-$arch"
+            docker rm "$cid" > /dev/null
+            file "banri-$arch" | tee /dev/stderr | grep -q "$want"
+          done
+
   release:
     needs: [build, docker]
     runs-on: ubuntu-24.04
