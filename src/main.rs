@@ -15,6 +15,7 @@ mod scan;
 mod source;
 mod store;
 mod torrent;
+mod update;
 mod web;
 
 use anyhow::Result;

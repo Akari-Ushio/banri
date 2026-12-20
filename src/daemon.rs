@@ -126,7 +126,15 @@ pub async fn run_forever(
     }
     let mut next_prune = tokio::time::Instant::now() + Duration::from_secs(86400);
     let mut probe = VersionProbe::default();
+    crate::update::load(store);
+    let mut next_update_check = tokio::time::Instant::now();
     loop {
+        if tokio::time::Instant::now() >= next_update_check {
+            let ok = crate::update::check(store, http).await.is_ok();
+            // 成功一天一次；失败（离线、被限流）一小时后再试
+            next_update_check = tokio::time::Instant::now()
+                + Duration::from_secs(if ok { 86400 } else { 3600 });
+        }
         let _ = round(data, store, http, interval_min, &mut probe).await;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval_min * 60)) => {}

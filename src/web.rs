@@ -296,6 +296,7 @@ fn layout(title: &str, nav: &str, problems: usize, body: Markup) -> Html<String>
     let item = |href: &str, key: &str, text: &str, badge: usize| {
         html! { a.nav.on[nav == key] href=(href) { (text) @if badge > 0 { span.count { (badge) } } } }
     };
+    let newer = crate::update::newer_available();
     Html(
         html! {
             (DOCTYPE)
@@ -313,7 +314,12 @@ fn layout(title: &str, nav: &str, problems: usize, body: Markup) -> Html<String>
                         (item("/", "home", "追番", 0))
                         (item("/problems", "problems", "问题", problems))
                         (item("/settings", "settings", "设置", 0))
-                        span.ver title="番之理 版本" { "v" (env!("CARGO_PKG_VERSION")) }
+                        span.ver {
+                            a href=(crate::update::REPO_URL) target="_blank" rel="noopener noreferrer" title="番之理 GitHub：反馈问题、查看更新" { "v" (env!("CARGO_PKG_VERSION")) }
+                            @if let Some(v) = &newer {
+                                " · " a.link href=(crate::update::release_url(v)) target="_blank" rel="noopener noreferrer" title="点击查看更新内容" { "有新版本 v" (v) }
+                            }
+                        }
                     } }
                     main { (body) }
                     script { (PreEscaped(SORT_JS)) }
@@ -1690,7 +1696,12 @@ async fn settings(State(st): State<AppState>) -> R<Html<String>> {
                 div.small class=(if result == "发送成功" { "ok" } else { "bad" }) { "上次发送 " (fmt_ts(*at)) " · " (result) }
             }
         }
-        div.app-ver { "番之理 v" (env!("CARGO_PKG_VERSION")) }
+        div.app-ver {
+            a.link href=(crate::update::REPO_URL) target="_blank" rel="noopener noreferrer" { "番之理 v" (env!("CARGO_PKG_VERSION")) }
+            @if let Some(v) = crate::update::newer_available() {
+                " · " a.link href=(crate::update::release_url(&v)) target="_blank" rel="noopener noreferrer" { "有新版本 v" (v) }
+            }
+        }
     };
     Ok(layout("设置", "settings", st.store.problem_count()?, body))
 }
