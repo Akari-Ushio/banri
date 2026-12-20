@@ -83,6 +83,8 @@ SSH_KEY=$HOME/.ssh/id_ed25519
 
 番之理免费开源，所有功能对所有人一致。如果你用得顺手，想帮我们分摊一点服务器和算力开销，可以在爱发电随手投喂：<https://afdian.com/a/desklightlab>。纯自愿，不附带任何专属功能或额外回报。
 
+<a href="https://afdian.com/a/desklightlab"><img src="docs/images/afdian-qr.png" alt="爱发电二维码" width="200"></a>
+
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。依赖的第三方 crate 各自的许可见其源码包。
