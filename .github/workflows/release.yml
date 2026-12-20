@@ -1,4 +1,5 @@
-# 推送 vX.Y.Z 标签时：编译 x86_64 / aarch64 静态程序，推 Docker Hub 多架构镜像，建 GitHub Release。
+# 推送 vX.Y.Z 标签时：编译 x86_64 / aarch64 静态程序，推 Docker Hub 多架构镜像，建 GitHub Release，
+# 最后在跨版本互斥下把 Docker latest 与 GitHub Latest 指向当前最高版本。
 # 需要仓库 secrets：DOCKERHUB_USERNAME、DOCKERHUB_TOKEN（Docker Hub access token，Read & Write）。
 name: release
 
@@ -99,8 +100,6 @@ jobs:
   docker:
     needs: build
     runs-on: ubuntu-24.04
-    outputs:
-      latest: ${{ steps.meta.outputs.latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,23 +115,16 @@ jobs:
         id: meta
         env:
           TAG: ${{ github.ref_name }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           cp docker/Dockerfile LICENSE ctx/
           cp /usr/share/zoneinfo/Asia/Tokyo ctx/localtime
           chmod +x ctx/bin/*/banri
           ls -lR ctx
-          # 只有本标签是仓库里最高的正式版本号时才移动 latest：重跑旧版本的发布不会把 latest 拉回旧版
-          highest=$({ git ls-remote --tags --refs "$REPO_URL" 'v*' \
-            | sed -n 's#.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p'; echo "$TAG"; } | sort -V | tail -1)
-          if [ "$highest" = "$TAG" ]; then latest=true; else latest=false; fi
-          echo "最高版本 $highest，本次 $TAG，latest=$latest"
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          # 这里只推版本号标签；latest 由最后的 latest 作业在跨版本互斥下统一移动
           {
             echo "tags<<EOF"
             echo "$IMAGE:${TAG#v}"
             echo "$IMAGE:$TAG"
-            [ "$latest" = true ] && echo "$IMAGE:latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -223,17 +215,73 @@ jobs:
           } > notes.md
           cat notes.md
 
-      - name: 建 GitHub Release（已存在则补传程序包）
+      - name: 建 GitHub Release（已存在则只补缺的程序包）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          LATEST: ${{ needs.docker.outputs.latest }}
         run: |
-          # 重跑同一标签时 Release 已在：覆盖上传程序包，不动已有说明和 Latest 标记
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Release $TAG 已存在，补传程序包"
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
-          else
+          # Latest 标记一律不在这里动，由 latest 作业统一处理
+          if assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> view.err); then
+            # 重跑同一标签时 Release 已在：不动说明；程序包与其 .sha256 成对检查，缺任一个才成对补传，已齐的不覆盖
+            echo "Release $TAG 已存在，检查缺失的程序包"
+            for pkg in dist/*.tar.gz; do
+              name=$(basename "$pkg")
+              if grep -qxF "$name" <<< "$assets" && grep -qxF "$name.sha256" <<< "$assets"; then
+                echo "已齐：$name"
+              else
+                echo "补传：$name 及其 .sha256"
+                gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$pkg" "$pkg.sha256"
+              fi
+            done
+          elif grep -qi 'release not found' view.err; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --latest="$LATEST" --title "$TAG" --notes-file notes.md dist/*
+              --latest=false --title "$TAG" --notes-file notes.md dist/*
+          else
+            cat view.err >&2
+            echo "::error::查询 Release $TAG 失败（不是“不存在”），不确定状态下不建也不传"
+            exit 1
           fi
+
+  latest:
+    # 所有版本共用一把锁：同一时刻只有一个发布在移动 latest；拿到锁后重新查最高版本再动，
+    # 旧版本晚于新版本完成时不会把 latest 拉回旧版。
+    # 动作是"指向当前最高版本"而不是"指向本次版本"：即使较新版本的这一步被排队替换掉，任何一次后续运行也会把 latest 收敛到最高版本。
+    needs: [docker, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 把 latest 指向最高版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          # 查询失败时 highest-tag.sh 非 0 退出，本步骤失败，latest 不动
+          highest=$(bash .github/scripts/highest-tag.sh "$REPO_URL")
+          echo "最高版本 $highest，本次 $TAG"
+          if [ "$highest" != "$TAG" ]; then
+            # 较高版本的镜像或 Release 还没发完：留给它自己的 latest 作业处理
+            if ! docker buildx imagetools inspect "$IMAGE:$highest" > /dev/null 2>&1 \
+              || ! gh release view "$highest" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "$highest 尚未发布完成，latest 不动"
+              exit 0
+            fi
+          fi
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$highest"
+          gh release edit "$highest" --repo "$GITHUB_REPOSITORY" --latest
+          docker buildx imagetools inspect "$IMAGE:latest"
