@@ -1,0 +1,210 @@
+# 推送 vX.Y.Z 标签时：编译 x86_64 / aarch64 静态程序，推 Docker Hub 多架构镜像，建 GitHub Release。
+# 需要仓库 secrets：DOCKERHUB_USERNAME、DOCKERHUB_TOKEN（Docker Hub access token，Read & Write）。
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: akariushio/banri
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: amd64
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 标签与 Cargo.toml 版本一致
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::标签 $TAG 与 Cargo.toml 版本 $version 不一致"
+            exit 1
+          fi
+
+      - name: 安装 musl 工具链
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: 测试
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo test --locked --release --target "$TARGET"
+
+      - name: 编译
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: 打包
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bin="target/$TARGET/release/banri"
+          file "$bin"
+          "$bin" --help > /dev/null
+          name="banri-$TAG-$TARGET"
+          mkdir -p "dist/$name" "image/bin/$ARCH"
+          cp "$bin" LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cp "$bin" "image/bin/$ARCH/banri"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image/
+          if-no-files-found: error
+
+  docker:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ctx
+          merge-multiple: true
+
+      - name: 准备构建上下文
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cp docker/Dockerfile ctx/
+          cp /usr/share/zoneinfo/Asia/Tokyo ctx/localtime
+          chmod +x ctx/bin/*/banri
+          ls -lR ctx
+          {
+            echo "tags<<EOF"
+            echo "$IMAGE:${TAG#v}"
+            echo "$IMAGE:$TAG"
+            echo "$IMAGE:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+        id: meta
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+
+      - name: 核对多架构清单
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$TAG" | tee manifest.txt
+          grep -q 'linux/amd64' manifest.txt
+          grep -q 'linux/arm64' manifest.txt
+
+  release:
+    needs: [build, docker]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: 生成发布说明
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          # 说明优先取 CHANGELOG.md 里本版本的一节（标题形如 "## vX.Y.Z" 或 "## X.Y.Z"），没有就取标签注释
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes=$(awk -v a="$TAG" -v b="${TAG#v}" '
+              /^## / { if (on) exit; h=$2; on=(h==a || h==b); next }
+              on { print }' CHANGELOG.md)
+          fi
+          if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            git fetch --no-tags --depth=1 "$REPO_URL" "+refs/tags/$TAG:refs/tags/$TAG"
+            if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then
+              notes=$(git tag -l --format='%(contents)' "$TAG")
+            fi
+          fi
+          {
+            [ -n "$notes" ] && printf '%s\n\n' "$notes"
+            echo "### Docker"
+            echo
+            echo '```sh'
+            echo "docker pull $IMAGE:$TAG"
+            echo '```'
+            echo
+            echo "镜像支持 linux/amd64 与 linux/arm64。"
+            echo
+            echo "### 程序包"
+            echo
+            echo "静态编译（musl），解压即用；每个包附 .sha256 校验文件。"
+          } > notes.md
+          cat notes.md
+
+      - name: 建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --notes-file notes.md dist/*

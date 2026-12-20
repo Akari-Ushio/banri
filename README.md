@@ -52,9 +52,13 @@ banri serve --data /path/to/data --listen 0.0.0.0:7893 --interval 15
 
 数据目录也可以用环境变量 `BANRI_DATA` 指定。打开 `http://<主机>:7893/` 在网页上配置 qBittorrent 地址、订阅和媒体库路径。qBittorrent 地址留空时为模拟推送：只算改名方案，不碰 qB。
 
+### 下载
+
+每个正式版在 GitHub Releases 页提供 x86_64 与 aarch64（arm64）两种静态编译程序包（附 sha256 校验），解压即可运行，不依赖系统库。
+
 ### Docker
 
-现成镜像在 Docker Hub（`akariushio/banri`，linux/amd64）：
+现成镜像在 Docker Hub（`akariushio/banri`，linux/amd64 与 linux/arm64）：
 
 ```sh
 docker run -d --name banri --restart unless-stopped \
@@ -66,7 +70,9 @@ docker run -d --name banri --restart unless-stopped \
 
 第二个 `-v` 挂媒体库；qBittorrent 看到的路径和容器里不同时，在设置页填「qB 里的媒体库路径」。`latest` 跟随最新正式版，`v1.11.0` 这类 tag 锁定版本。docker-compose 写法见 [docker/DockerHub简介.md](docker/DockerHub简介.md)。
 
-自己打镜像：`docker/Dockerfile` 只打包一个静态编译的程序。`docker/build.sh` 在本机用 musl 目标编译后，通过 ssh 传到 Docker 主机上打镜像：
+镜像默认时区为 Asia/Tokyo，数据卷 `/data`，端口 7893。
+
+正式版的程序包和镜像由 GitHub Actions 在推送版本标签时自动编译发布，流程见 [docker/发布镜像.md](docker/发布镜像.md)。自己在本地打测试镜像：`docker/Dockerfile` 只打包静态编译的程序，`docker/build.sh` 在本机用 musl 目标编译后，通过 ssh 传到 Docker 主机上打镜像：
 
 ```sh
 docker/build.sh user@docker-host
@@ -78,10 +84,6 @@ docker/build.sh user@docker-host
 BANRI_HOST=root@docker-host
 SSH_KEY=$HOME/.ssh/id_ed25519
 ```
-
-镜像默认时区为 Asia/Tokyo，数据卷 `/data`，端口 7893。
-
-维护者构建并发布到 Docker Hub（`akariushio/banri`）的流程见 [docker/发布镜像.md](docker/发布镜像.md)。
 
 ## 支持
 
