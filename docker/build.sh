@@ -18,7 +18,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | sed 's/.*"target_directory":"\([^"]*\)".*/\1/')
 CTX=$(mktemp -d)
 trap 'rm -rf "$CTX"' EXIT
-cp docker/Dockerfile "$CTX/"
+cp docker/Dockerfile LICENSE "$CTX/"
 mkdir -p "$CTX/bin/amd64"
 cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/banri" "$CTX/bin/amd64/"
 cp /usr/share/zoneinfo/Asia/Tokyo "$CTX/localtime"

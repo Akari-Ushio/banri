@@ -99,6 +99,8 @@ jobs:
   docker:
     needs: build
     runs-on: ubuntu-24.04
+    outputs:
+      latest: ${{ steps.meta.outputs.latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,21 +113,28 @@ jobs:
           merge-multiple: true
 
       - name: 准备构建上下文
+        id: meta
         env:
           TAG: ${{ github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          cp docker/Dockerfile ctx/
+          cp docker/Dockerfile LICENSE ctx/
           cp /usr/share/zoneinfo/Asia/Tokyo ctx/localtime
           chmod +x ctx/bin/*/banri
           ls -lR ctx
+          # 只有本标签是仓库里最高的正式版本号时才移动 latest：重跑旧版本的发布不会把 latest 拉回旧版
+          highest=$({ git ls-remote --tags --refs "$REPO_URL" 'v*' \
+            | sed -n 's#.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p'; echo "$TAG"; } | sort -V | tail -1)
+          if [ "$highest" = "$TAG" ]; then latest=true; else latest=false; fi
+          echo "最高版本 $highest，本次 $TAG，latest=$latest"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
           {
             echo "tags<<EOF"
             echo "$IMAGE:${TAG#v}"
             echo "$IMAGE:$TAG"
-            echo "$IMAGE:latest"
+            [ "$latest" = true ] && echo "$IMAGE:latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-        id: meta
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -214,10 +223,17 @@ jobs:
           } > notes.md
           cat notes.md
 
-      - name: 建 GitHub Release
+      - name: 建 GitHub Release（已存在则补传程序包）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          LATEST: ${{ needs.docker.outputs.latest }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --notes-file notes.md dist/*
+          # 重跑同一标签时 Release 已在：覆盖上传程序包，不动已有说明和 Latest 标记
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG 已存在，补传程序包"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --latest="$LATEST" --title "$TAG" --notes-file notes.md dist/*
+          fi
