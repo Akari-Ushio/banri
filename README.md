@@ -79,6 +79,10 @@ SSH_KEY=$HOME/.ssh/id_ed25519
 
 维护者构建并发布到 Docker Hub（`akariushio/banri`）的流程见 [docker/发布镜像.md](docker/发布镜像.md)。
 
+## 支持
+
+番之理免费开源，所有功能对所有人一致。如果你用得顺手，想帮我们分摊一点服务器和算力开销，可以在爱发电随手投喂：<https://afdian.com/a/desklightlab>。纯自愿，不附带任何专属功能或额外回报。
+
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。依赖的第三方 crate 各自的许可见其源码包。
