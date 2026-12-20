@@ -88,3 +88,7 @@ SSH_KEY=$HOME/.ssh/id_ed25519
 MIT，见 [LICENSE](LICENSE)。依赖的第三方 crate 各自的许可见其源码包。
 
 本工具只负责整理你自己订阅的 RSS 与下载任务，不提供、不托管任何内容；请遵守所在地法律和各站点的使用规约。
+
+---
+
+同系列：AI打工挣算力 · 全部工具见 <https://akari-ushio.github.io/ai-dagong/> · 演示视频见 B 站「AI打工挣算力」
