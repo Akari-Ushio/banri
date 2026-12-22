@@ -458,11 +458,14 @@ impl Store {
                  source = COALESCE(excluded.source, source)",
             params![mikan_bangumi_id, subgroup_id, subject, t, source],
         )?;
-        let state: String = self.c().query_row(
-            "SELECT state FROM subscription WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2",
+        let (state, unsubscribed_at): (String, Option<i64>) = self.c().query_row(
+            "SELECT state, unsubscribed_at FROM subscription WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2",
             params![mikan_bangumi_id, subgroup_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        if unsubscribed_at.is_some() {
+            return Ok(SubState::Unsubscribed);
+        }
         Ok(match state.as_str() {
             "archived" => SubState::Archived,
             "unsubscribed" => SubState::Unsubscribed,
@@ -509,21 +512,21 @@ impl Store {
         c.execute(
             "UPDATE subscription SET missing_guid = ?3, missing_since = ?4
              WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2 AND origin = 'aggregate'
-               AND state = 'active' AND missing_since IS NULL",
+               AND state IN ('active', 'archived') AND unsubscribed_at IS NULL AND missing_since IS NULL",
             params![bangumi, group, guid, at],
         )?;
         if aggregate_succeeded {
             c.execute(
                 "UPDATE subscription SET missing_confirmed_at = COALESCE(missing_confirmed_at, ?3)
                  WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2 AND origin = 'aggregate'
-                   AND state = 'active' AND missing_since <= ?3",
+                   AND state IN ('active', 'archived') AND unsubscribed_at IS NULL AND missing_since <= ?3",
                 params![bangumi, group, at],
             )?;
         }
         Ok(c.execute(
-            "UPDATE subscription SET state = 'unsubscribed', unsubscribed_at = ?3
+            "UPDATE subscription SET state = CASE WHEN state = 'archived' THEN state ELSE 'unsubscribed' END, unsubscribed_at = ?3
              WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2 AND origin = 'aggregate'
-               AND state = 'active' AND missing_confirmed_at IS NOT NULL
+               AND state IN ('active', 'archived') AND unsubscribed_at IS NULL AND missing_confirmed_at IS NOT NULL
                AND missing_since <= ?3 - 21600",
             params![bangumi, group, at],
         )? > 0)
@@ -532,7 +535,7 @@ impl Store {
     pub fn ignore_unsubscribed(&self, bangumi: u32, group: u32) -> Result<()> {
         self.c().execute(
             "UPDATE subscription SET unsubscribed_ignored = 1
-             WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2 AND state = 'unsubscribed'",
+             WHERE mikan_bangumi_id = ?1 AND subgroup_id = ?2 AND unsubscribed_at IS NOT NULL",
             params![bangumi, group],
         )?;
         Ok(())
@@ -658,7 +661,7 @@ impl Store {
              WHERE d.kind = 'download' AND d.pushed_at IS NULL AND d.torrent_url IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM subscription s
                    WHERE s.mikan_bangumi_id = d.mikan_bangumi_id
-                     AND s.subgroup_id = d.subgroup_id AND s.state = 'unsubscribed')
+                     AND s.subgroup_id = d.subgroup_id AND s.unsubscribed_at IS NOT NULL)
              ORDER BY d.pub_date, d.id LIMIT ?1",
         )?;
         let lim = limit.map_or(-1, |l| l as i64);
@@ -807,7 +810,7 @@ impl Store {
                OR (kind = 'download' AND push_error IS NOT NULL AND pushed_at IS NULL))
              AND NOT EXISTS (SELECT 1 FROM subscription s
                  WHERE s.mikan_bangumi_id = d.mikan_bangumi_id
-                   AND s.subgroup_id = d.subgroup_id AND s.state = 'unsubscribed')
+                   AND s.subgroup_id = d.subgroup_id AND s.unsubscribed_at IS NOT NULL)
              ORDER BY id DESC",
             &[],
         )?;

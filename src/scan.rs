@@ -98,6 +98,33 @@ async fn season_parts(http: &Http, store: &Store, subject: &Subject) -> Result<V
     Ok(parts)
 }
 
+// 元数据暂不可用时继续拉取，避免把待追的分割部分静默丢掉。
+async fn shared_source_needed(http: &Http, store: &Store, sid: u32) -> bool {
+    async fn check(http: &Http, store: &Store, sid: u32) -> Result<bool> {
+        let subject = bangumi::subject(http, store, sid).await?;
+        for part in season_parts(http, store, &subject)
+            .await?
+            .into_iter()
+            .filter(|p| p.id != sid)
+        {
+            if store.subject_archived(part.id)? {
+                continue;
+            }
+            let episodes = bangumi::episodes(http, store, part.id).await?;
+            let main: Vec<u32> = episodes
+                .iter()
+                .filter(|e| e.kind == 0)
+                .map(|e| e.id)
+                .collect();
+            if main.is_empty() || store.claimed_count(part.id, &main)? < main.len() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    check(http, store, sid).await.unwrap_or(true)
+}
+
 async fn read_feed(http: &Http, store: &Store, url: &str, label: &str) -> Result<Vec<RawItem>> {
     let text = http.get_text(url).await;
     if health::is_mikan_rss(url) {
@@ -118,7 +145,17 @@ pub async fn run(
     lib: &LibraryIndex,
     expand: bool,
 ) -> Result<Vec<Outcome>> {
-    let base = cfg.mikan_base();
+    run_with_base(cfg, http, store, lib, expand, &cfg.mikan_base()).await
+}
+
+async fn run_with_base(
+    cfg: &Config,
+    http: &Http,
+    store: &Store,
+    lib: &LibraryIndex,
+    expand: bool,
+    base: &str,
+) -> Result<Vec<Outcome>> {
     let mut pages = mikan::PageRound::default();
     // 1. 读配置里的 RSS
     let mut items: Vec<RawItem> = Vec::new();
@@ -201,6 +238,18 @@ pub async fn run(
     // 3. 聚合 RSS 只给最近几条；再读每个订阅的单番 RSS，补上漏掉的集
     if expand {
         let mut all: HashSet<(u32, u32)> = store.active_subscriptions()?.into_iter().collect();
+        // 一个入口可能同时服务已归档的第一部分和尚未攒齐的续篇。
+        for sub in store
+            .subscriptions()?
+            .iter()
+            .filter(|s| s.archived && s.unsubscribed_at.is_none() && s.mikan_bangumi_id != 0)
+        {
+            if let Some(sid) = sub.subject_id {
+                if shared_source_needed(http, store, sid).await {
+                    all.insert((sub.mikan_bangumi_id, sub.subgroup_id));
+                }
+            }
+        }
         all.extend(subs.iter().copied());
         all.retain(|p| !direct.contains(p));
         let mut seen: HashSet<String> = items.iter().map(|i| i.guid.clone()).collect();
@@ -420,12 +469,8 @@ async fn judge_inner(
         };
         if let Some(g) = m.subgroup_id {
             match store.touch_subscription(m.bangumi_id, g, Some(subject_id), None)? {
-                SubState::Archived => {
-                    o.subject = bangumi::subject(http, store, subject_id).await.ok();
-                    return Ok(Verdict::Skip("这一季已攒齐并归档".into()));
-                }
                 SubState::Unsubscribed => return Ok(Verdict::Skip("已在 Mikan 退订".into())),
-                SubState::Active => {}
+                SubState::Archived | SubState::Active => {}
             }
         }
         subject_id
@@ -440,16 +485,12 @@ async fn judge_inner(
         o.subgroup_id = Some(key);
         o.subgroup_name = Some(feed_host(&o.item.source));
         if store.touch_subscription(0, key, Some(subject_id), Some(&o.item.source))?
-            == SubState::Archived
+            == SubState::Unsubscribed
         {
-            o.subject = bangumi::subject(http, store, subject_id).await.ok();
-            return Ok(Verdict::Skip("这一季已攒齐并归档".into()));
+            return Ok(Verdict::Skip("已退订".into()));
         }
         subject_id
     };
-    if store.subject_archived(subject_id)? {
-        return Ok(Verdict::Skip("这一季已攒齐并归档".into()));
-    }
     let subject = bangumi::subject(http, store, subject_id).await?;
     o.subject = Some(subject.clone());
     // 剧场版整部就是一个种子，不能当合集跳过
@@ -557,9 +598,10 @@ async fn judge_inner(
     // 对上的集属于同一季的另一部分（分割番）：记到那个条目名下
     if let Some(&owner) = meta.owner.get(&ep.id) {
         if owner != subject_id {
-            if let Ok(s) = bangumi::subject(http, store, owner).await {
-                o.subject = Some(s);
-            }
+            o.subject = Some(bangumi::subject(http, store, owner).await?);
+        }
+        if store.subject_archived(owner)? {
+            return Ok(Verdict::Skip("这一季已攒齐并归档".into()));
         }
     }
     let info = match &meta.season {
@@ -609,6 +651,129 @@ fn inside_aggregate_window(item: &RawItem, aggregate_oldest: Option<i64>, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_mikan_source_keeps_fetching_after_first_part_archived() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        let app = axum::Router::new().route("/RSS/Bangumi", axum::routing::get(move || {
+            let round = requests.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let item = |n: &str, hash: &str| format!("<item><title>[Group] Example - {n} [1080p].mkv</title><guid>{hash}</guid><link>https://mikanani.me/Home/Episode/{hash}</link><enclosure url=\"magnet:?xt=urn:btih:{hash}\"/></item>");
+                let mut xml = format!("<rss><channel>{}", item("01", &"a".repeat(40)));
+                if round > 0 {
+                    xml.push_str(&item("01", &"b".repeat(40)));
+                    xml.push_str(&item("02", &"c".repeat(40)));
+                }
+                xml.push_str("</channel></rss>");
+                xml
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.aggregate_seen(1, 2).unwrap();
+        store.touch_subscription(1, 2, Some(10), None).unwrap();
+        store
+            .put_mikan_bangumi(1, Some(10), Some("Example"))
+            .unwrap();
+        for hash in ["a", "b", "c"] {
+            store
+                .put_mikan_episode(
+                    &hash.repeat(40),
+                    &crate::store::MikanEpisode {
+                        bangumi_id: 1,
+                        subgroup_id: Some(2),
+                        subgroup_name: None,
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .cache_put(
+                "bgm:subject:v2:10",
+                r#"{"id":10,"name":"Example","platform":"TV","type":2}"#,
+            )
+            .unwrap();
+        store
+            .cache_put(
+                "bgm:subject:v2:20",
+                r#"{"id":20,"name":"Example Part 2","platform":"TV","type":2}"#,
+            )
+            .unwrap();
+        store
+            .cache_put(
+                "bgm:relations:10",
+                r#"[{"id":20,"relation":"续集","type":2}]"#,
+            )
+            .unwrap();
+        store
+            .cache_put(
+                "bgm:relations:20",
+                r#"[{"id":10,"relation":"前传","type":2}]"#,
+            )
+            .unwrap();
+        store
+            .cache_put(
+                "bgm:episodes:10",
+                r#"[{"id":101,"type":0,"sort":1,"ep":1}]"#,
+            )
+            .unwrap();
+        store
+            .cache_put(
+                "bgm:episodes:20",
+                r#"[{"id":201,"type":0,"sort":2,"ep":2},{"id":202,"type":0,"sort":3,"ep":3}]"#,
+            )
+            .unwrap();
+        store.claim(101, 10, 1).unwrap();
+        let http = Http::new().unwrap();
+        let lib = LibraryIndex::load(
+            std::path::Path::new("/nonexistent"),
+            std::path::Path::new("/nonexistent"),
+        );
+        let cfg = Config::default();
+        run_with_base(&cfg, &http, &store, &lib, true, &base)
+            .await
+            .unwrap();
+        assert!(store.subscriptions().unwrap()[0].archived);
+        let outcomes = run_with_base(&cfg, &http, &store, &lib, true, &base)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(store.claimed(201).unwrap());
+        assert!(!store.claimed(202).unwrap());
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o.item.guid == "b".repeat(40) && matches!(o.verdict, Verdict::Skip(_)))
+        );
+        assert!(outcomes.iter().any(
+            |o| o.item.guid == "c".repeat(40) && matches!(o.verdict, Verdict::Download { .. })
+        ));
+        let t = crate::store::now();
+        assert!(!store.solo_missing(1, 2, "new", true, t).unwrap());
+        assert!(store.solo_missing(1, 2, "new", true, t + 21600).unwrap());
+        assert_eq!(
+            store.touch_subscription(1, 2, Some(10), None).unwrap(),
+            SubState::Unsubscribed
+        );
+        assert!(store.pending_pushes(None).unwrap().is_empty());
+        run_with_base(&cfg, &http, &store, &lib, true, &base)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        store.aggregate_seen(1, 2).unwrap();
+        assert_eq!(
+            store.touch_subscription(1, 2, Some(10), None).unwrap(),
+            SubState::Archived
+        );
+        server.abort();
+    }
 
     #[test]
     fn split_parts_archive_independently() {
