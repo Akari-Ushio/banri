@@ -24,35 +24,17 @@ env:
 
 jobs:
   sync:
+    # 仅允许正式仓库的 main 分支写入正式 Docker Hub Overview；手动在非 main 分支触发直接跳过
     if: github.repository == 'Akari-Ushio/banri' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
+      # 显式检出当前远端最新 main（而非事件历史 SHA），避免旧任务晚到或手动重跑旧任务时用旧 README 覆盖新版
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
 
-      - name: 校验发布源是否为当前 main 最新提交
-        id: guard
-        run: |
-          HEAD_SHA="$(git rev-parse HEAD)"
-          rc=0
-          python3 .github/scripts/sync-dockerhub-readme.py \
-            --check-guard \
-            --repo "${GITHUB_REPOSITORY}" \
-            --git-ref "${GITHUB_REF}" \
-            --event-sha "${GITHUB_SHA}" \
-            --head-sha "${HEAD_SHA}" || rc=$?
-          if [ "$rc" -eq 0 ]; then
-            echo "should_sync=true" >> "${GITHUB_OUTPUT}"
-          elif [ "$rc" -eq 2 ]; then
-            echo "should_sync=false" >> "${GITHUB_OUTPUT}"
-          else
-            exit "$rc"
-          fi
-
       - name: 同步 README 到 Docker Hub
-        if: steps.guard.outputs.should_sync == 'true'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_README_TOKEN: ${{ secrets.DOCKERHUB_README_TOKEN }}
