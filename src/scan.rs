@@ -35,6 +35,29 @@ struct Meta {
     season: Result<SeasonInfo, String>,
 }
 
+/// 已有的正片列表全部认领时归档；空列表不能视为已齐。
+pub(crate) fn archive_if_complete(store: &Store, sid: u32, episodes: &[Episode]) -> Result<()> {
+    let main: Vec<u32> = episodes
+        .iter()
+        .filter(|e| e.kind == 0)
+        .map(|e| e.id)
+        .collect();
+    if !main.is_empty() && store.claimed_count(sid, &main)? == main.len() {
+        store.archive_subject(sid)?;
+    }
+    Ok(())
+}
+
+fn archive_from_meta(store: &Store, sid: u32, meta: &Meta) -> Result<()> {
+    let own: Vec<Episode> = meta
+        .episodes
+        .iter()
+        .filter(|e| meta.owner.get(&e.id) == Some(&sid))
+        .cloned()
+        .collect();
+    archive_if_complete(store, sid, &own)
+}
+
 /// 同一季的所有部分：顺着前传、续集把相邻的分割番（「第2部分」等）都找出来。
 /// Mikan 常把分割番的几个部分放在同一个番组页里、只链接到第 1 部分。
 async fn season_parts(http: &Http, store: &Store, subject: &Subject) -> Result<Vec<Subject>> {
@@ -301,15 +324,7 @@ pub async fn run(
     }
     for sid in touched {
         if let Some(m) = metas.get(&sid) {
-            let main: Vec<u32> = m
-                .episodes
-                .iter()
-                .filter(|e| e.kind == 0)
-                .map(|e| e.id)
-                .collect();
-            if !main.is_empty() && store.claimed_count(sid, &main)? == main.len() {
-                store.archive_subject(sid)?;
-            }
+            archive_from_meta(store, sid, m)?;
         }
     }
     // 7. 顺手刷新追番中各季的条目和集数列表（有缓存，过期才真的请求），首页的封面和缺集靠它保持新鲜
@@ -321,7 +336,9 @@ pub async fn run(
     {
         if let Some(id) = s.subject_id.filter(|id| refreshed.insert(*id)) {
             let _ = bangumi::subject(http, store, id).await;
-            let _ = bangumi::episodes(http, store, id).await;
+            if let Ok(episodes) = bangumi::episodes(http, store, id).await {
+                archive_if_complete(store, id, &episodes)?;
+            }
         }
     }
     Ok(outcomes)
@@ -592,6 +609,83 @@ fn inside_aggregate_window(item: &RawItem, aggregate_oldest: Option<i64>, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_parts_archive_independently() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.touch_subscription(1, 1, Some(10), None).unwrap();
+        store.touch_subscription(2, 1, Some(20), None).unwrap();
+        let episodes: Vec<Episode> = serde_json::from_str(r#"[{"id":101,"type":0,"sort":1},{"id":102,"type":0,"sort":2},{"id":201,"type":0,"sort":3}]"#).unwrap();
+        let meta = Meta {
+            episodes,
+            owner: [(101, 10), (102, 10), (201, 20)].into_iter().collect(),
+            season: Err(String::new()),
+        };
+        store.claim(101, 10, 1).unwrap();
+        archive_from_meta(&store, 10, &meta).unwrap();
+        assert!(
+            !store
+                .subscriptions()
+                .unwrap()
+                .iter()
+                .find(|s| s.subject_id == Some(10))
+                .unwrap()
+                .archived
+        );
+        store.claim(102, 10, 1).unwrap();
+        archive_from_meta(&store, 10, &meta).unwrap();
+        archive_from_meta(&store, 20, &meta).unwrap();
+        let subs = store.subscriptions().unwrap();
+        assert!(
+            subs.iter()
+                .find(|s| s.subject_id == Some(10))
+                .unwrap()
+                .archived
+        );
+        assert!(
+            !subs
+                .iter()
+                .find(|s| s.subject_id == Some(20))
+                .unwrap()
+                .archived
+        );
+        store.claim(201, 20, 1).unwrap();
+        archive_from_meta(&store, 20, &meta).unwrap();
+        assert!(
+            store
+                .subscriptions()
+                .unwrap()
+                .iter()
+                .find(|s| s.subject_id == Some(20))
+                .unwrap()
+                .archived
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_archives_existing_complete_subscription() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.touch_subscription(1, 1, Some(10), None).unwrap();
+        store.claim(101, 10, 1).unwrap();
+        store
+            .cache_put(
+                "bgm:subject:v2:10",
+                r#"{"id":10,"name":"Example","type":2}"#,
+            )
+            .unwrap();
+        store
+            .cache_put("bgm:episodes:10", r#"[{"id":101,"type":0,"sort":1}]"#)
+            .unwrap();
+        let http = Http::new().unwrap();
+        let lib = LibraryIndex::load(
+            std::path::Path::new("/nonexistent"),
+            std::path::Path::new("/nonexistent"),
+        );
+        run(&Config::default(), &http, &store, &lib, false)
+            .await
+            .unwrap();
+        assert!(store.subscriptions().unwrap()[0].archived);
+    }
 
     #[test]
     fn only_network_and_grouped_page_errors_wait() {

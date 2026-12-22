@@ -1358,6 +1358,7 @@ async fn manual_confirm(
         return Err(anyhow::anyhow!("第 {n} 集已经有了").into());
     }
     st.kick.notify_one(); // 马上推送，不等下一轮
+    crate::scan::archive_if_complete(&st.store, sid, &eps)?;
     Ok(Redirect::to(&format!("/season/{sid}")))
 }
 
@@ -1858,6 +1859,55 @@ async fn save_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_confirm_archives_after_last_episode() {
+        let dir = std::env::temp_dir().join(format!(
+            "banri-manual-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Config::default().save(&dir).unwrap();
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        store.touch_subscription(1, 1, Some(10), None).unwrap();
+        store.claim(101, 10, 1).unwrap();
+        store
+            .cache_put(
+                "bgm:subject:v2:10",
+                r#"{"id":10,"name":"Example","platform":"TV","type":2}"#,
+            )
+            .unwrap();
+        store.cache_put("bgm:relations:10", "[]").unwrap();
+        store
+            .cache_put(
+                "bgm:episodes:10",
+                r#"[{"id":101,"type":0,"sort":1},{"id":102,"type":0,"sort":2}]"#,
+            )
+            .unwrap();
+        let st = AppState {
+            data: dir.clone(),
+            store: store.clone(),
+            http: Arc::new(Http::new().unwrap()),
+            kick: Arc::new(Notify::new()),
+            interval_min: 15,
+        };
+        let form = [
+            ("token".to_string(), "upload:test".to_string()),
+            ("title".to_string(), "Example".to_string()),
+            ("episode".to_string(), "102".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            manual_confirm(State(st), Path(10), Form(form))
+                .await
+                .is_ok()
+        );
+        assert!(store.claimed(102).unwrap());
+        assert!(store.subscriptions().unwrap()[0].archived);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn access_password_guards_real_routes_and_can_rotate_or_clear() {
