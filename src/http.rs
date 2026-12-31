@@ -139,17 +139,23 @@ impl Http {
 
     /// 下载种子文件等二进制内容；和 get_text 一样失败会重试（nyaa 偶尔 502）。
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let mut last_err = None;
+        let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..3u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(attempt * 3)).await;
             }
             match self.client.get(url).send().await {
-                Ok(r) if r.status().is_success() => return Ok(r.bytes().await?.to_vec()),
+                Ok(r) if r.status().is_success() => {
+                    return Ok(r
+                        .bytes()
+                        .await
+                        .map_err(reqwest::Error::without_url)?
+                        .to_vec());
+                }
                 Ok(r) if r.status().is_client_error() => {
                     return Err(ClientError(format!("{} 返回 {}", redact(url), r.status())).into());
                 }
-                Ok(r) => last_err = Some(anyhow::anyhow!("{} 返回 {}", redact(url), r.status())),
+                Ok(r) => last_err = Some(UpstreamStatus(r.status()).into()),
                 Err(e) => last_err = Some(e.without_url().into()),
             }
         }

@@ -7,9 +7,10 @@ use crate::health::{self, ParseFailure};
 use crate::http::Http;
 use crate::library::LibraryIndex;
 use crate::mikan;
-use crate::parse::{self, ParsedTitle};
+use crate::parse::{self, EpisodeField, ParsedTitle};
 use crate::source::{self, RawItem};
 use crate::store::{NewDecision, Store, SubState};
+use crate::torrent;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
@@ -438,6 +439,87 @@ fn failure_verdict(error: anyhow::Error) -> Verdict {
     Verdict::hold(format!("出错：{error:#}"))
 }
 
+/// 只有标题缺集数、且已通过现有筛选时才读种子。不缓存 HTTP 或解析失败。
+async fn recover_episode(
+    http: &Http,
+    store: &Store,
+    item: &RawItem,
+    parsed: &mut ParsedTitle,
+) -> Result<Option<Verdict>> {
+    let hold = || Some(Verdict::hold("标题里认不出集数"));
+    let Some(url) = item.torrent_url.as_deref().filter(|url| {
+        reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    }) else {
+        return Ok(hold());
+    };
+    let key = format!("torrent:files:{}", crate::store::rss_key(url));
+    let files: Vec<(String, u64)> = if let Some(value) = store.cache_get_any(&key)? {
+        serde_json::from_str(&value)?
+    } else {
+        let bytes = match http.get_bytes(url).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Ok(match health::classify(&error) {
+                    Some(failure) if failure.kind == health::Kind::Network => {
+                        Some(Verdict::WaitDependency(format!(
+                            "等网络恢复：下载种子文件：{}",
+                            failure.summary
+                        )))
+                    }
+                    _ => hold(),
+                });
+            }
+        };
+        let Ok(meta) = torrent::parse(&bytes) else {
+            return Ok(hold());
+        };
+        store.cache_put(&key, &serde_json::to_string(&meta.files)?)?;
+        meta.files
+    };
+    let videos: Vec<_> = files
+        .iter()
+        .filter(|(path, _)| torrent::is_episode_video(path))
+        .map(|(path, _)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            parse::parse_title(stem)
+        })
+        .collect();
+    let Some((file_title, rest)) = videos.split_first() else {
+        return Ok(hold());
+    };
+    if !rest.is_empty() {
+        // Skip 是终态：只有每个文件都有独立且可比较的集号时才判合集。
+        let count = videos.len();
+        let mut numbers = HashSet::new();
+        let all_distinct = videos.iter().all(|p| {
+            let EpisodeField::Single(n) = p.episode else {
+                return false;
+            };
+            !p.batch
+                && p.season_hint == file_title.season_hint
+                && numbers.insert(n)
+                && p.alt_episode
+                    .is_none_or(|alt| alt == n || numbers.insert(alt))
+        });
+        return Ok(Some(if all_distinct {
+            Verdict::Skip(format!(
+                "种子文件里有 {count} 个不同集数的正片视频，判为合集"
+            ))
+        } else {
+            Verdict::hold(format!("种子文件里有 {count} 个视频，无法确认是不同集"))
+        }));
+    }
+    if !matches!(file_title.episode, EpisodeField::Single(_)) {
+        return Ok(hold());
+    }
+    // 只补对集数需要的字段，偏好和候选排序仍按 RSS 标题。
+    parsed.episode = file_title.episode.clone();
+    parsed.alt_episode = file_title.alt_episode;
+    parsed.season_hint = file_title.season_hint.or(parsed.season_hint);
+    Ok(None)
+}
+
 async fn judge_inner(
     cfg: &Config,
     http: &Http,
@@ -501,6 +583,11 @@ async fn judge_inner(
     }
     if let Some(v) = pre {
         return Ok(v);
+    }
+    if o.parsed.episode == EpisodeField::Missing {
+        if let Some(verdict) = recover_episode(http, store, &o.item, &mut o.parsed).await? {
+            return Ok(verdict);
+        }
     }
 
     if !metas.contains_key(&subject_id) {
@@ -651,6 +738,244 @@ fn inside_aggregate_window(item: &RawItem, aggregate_oldest: Option<i64>, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AO_NO_HAKO: &str = "【示例字幕组】[青之箱 第二季 / アオのハコ Season 2 / Ao no Hako Season 2][WebRip][1080P][HEVC-10bit][AAC]";
+
+    struct TorrentScan {
+        cfg: Config,
+        store: Store,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl TorrentScan {
+        async fn new(title: &str, paths: &[&str], mikan: bool, failures: usize) -> Self {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            for (key, value) in [
+                (
+                    "bgm:subject:v2:10",
+                    r#"{"id":10,"name":"Example","platform":"TV","type":2}"#,
+                ),
+                ("bgm:relations:10", "[]"),
+                (
+                    "bgm:episodes:10",
+                    r#"[{"id":101,"type":0,"sort":1},{"id":102,"type":0,"sort":2},{"id":103,"type":0,"sort":3}]"#,
+                ),
+            ] {
+                store.cache_put(key, value).unwrap();
+            }
+            let link = if mikan {
+                let hash = "a".repeat(40);
+                store
+                    .put_mikan_bangumi(1, Some(10), Some("Example"))
+                    .unwrap();
+                store
+                    .put_mikan_episode(
+                        &hash,
+                        &crate::store::MikanEpisode {
+                            bangumi_id: 1,
+                            subgroup_id: Some(2),
+                            subgroup_name: None,
+                        },
+                    )
+                    .unwrap();
+                format!("<link>https://mikanani.me/Home/Episode/{hash}</link>")
+            } else {
+                String::new()
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let xml = format!(
+                "<rss><channel><item><guid>release</guid><title>{title}</title>{link}<enclosure url=\"{base}/release.torrent\"/></item></channel></rss>"
+            );
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let mut payload = String::from("d4:infod5:filesl");
+            for path in paths {
+                payload.push_str("d6:lengthi1e4:pathl");
+                for part in path.split('/') {
+                    payload.push_str(&format!("{}:{part}", part.len()));
+                }
+                payload.push_str("ee");
+            }
+            payload.push_str("e4:name7:Example12:piece lengthi1e6:pieces0:ee");
+            let app = axum::Router::new()
+                .route(
+                    "/rss",
+                    axum::routing::get(move || std::future::ready(xml.clone())),
+                )
+                .route(
+                    "/release.torrent",
+                    axum::routing::get(move || {
+                        let failed = count.fetch_add(1, Ordering::SeqCst) < failures;
+                        std::future::ready(if failed {
+                            (axum::http::StatusCode::BAD_GATEWAY, String::new())
+                        } else {
+                            (axum::http::StatusCode::OK, payload.clone())
+                        })
+                    }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let cfg = Config {
+                feeds: vec![crate::config::FeedEntry {
+                    url: format!("{base}/rss"),
+                    name: None,
+                    subject: Some(10),
+                }],
+                ..Config::default()
+            };
+            Self {
+                cfg,
+                store,
+                requests,
+                server,
+            }
+        }
+
+        async fn round(&self) -> Outcome {
+            let http = Http::new().unwrap();
+            let lib = LibraryIndex::load(
+                std::path::Path::new("/nonexistent"),
+                std::path::Path::new("/nonexistent"),
+            );
+            let mut results = run(&self.cfg, &http, &self.store, &lib, false)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            results.pop().unwrap()
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for TorrentScan {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn both_aonohako_mikan_releases_skip_as_twelve_file_batches() {
+        let paths: Vec<_> = (1..=12)
+            .map(|n| format!("Ao no Hako Season 2 - {n:02} [WebRip 1080P].mp4"))
+            .collect();
+        let files: Vec<_> = paths.iter().map(String::as_str).collect();
+        for sub in ["简日内嵌", "繁日内嵌"] {
+            let title = format!("{AO_NO_HAKO}[{sub}]");
+            let parsed = parse::parse_title(&title);
+            assert_eq!(parsed.episode, EpisodeField::Missing);
+            assert!(!parsed.batch);
+            let scan = TorrentScan::new(&title, &files, true, 0).await;
+            assert!(
+                matches!(scan.round().await.verdict, Verdict::Skip(r) if r.contains("12 个不同集数的正片视频"))
+            );
+            assert!(scan.store.finally_decided("release").unwrap());
+            assert_eq!(scan.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_batch_also_skips_on_non_mikan_rss() {
+        let scan = TorrentScan::new(
+            "Example [1080p]",
+            &["Example - 01.mp4", "Example - 02.mp4"],
+            false,
+            0,
+        )
+        .await;
+        assert!(
+            matches!(scan.round().await.verdict, Verdict::Skip(r) if r.contains("2 个不同集数的正片视频"))
+        );
+        assert!(!scan.store.claimed(101).unwrap());
+    }
+
+    #[tokio::test]
+    async fn single_main_video_maps_by_filename_even_with_extras() {
+        for paths in [
+            vec!["Example - 01.mp4"],
+            vec!["Example - 01.mkv", "Example.NCOP01.mkv"],
+            vec![
+                "EDENS ZERO - 01.mp4",
+                "EDENS ZERO NCOP01 [1080P].mp4",
+                "NCED/clean.mp4",
+            ],
+        ] {
+            let scan = TorrentScan::new("Example [1080p]", &paths, false, 0).await;
+            let outcome = scan.round().await;
+            assert!(matches!(outcome.verdict, Verdict::Download { .. }));
+            assert_eq!(outcome.episode.unwrap().id, 101);
+            assert_eq!(scan.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_videos_without_distinct_episode_numbers_stay_held() {
+        for paths in [
+            ["Example - 01 [720p].mkv", "Example - 01 [1080p].mkv"],
+            ["Example [01(73)].mkv", "Example - 73.mkv"],
+            ["Example - 01.mkv", "Example - Unlabelled Extra.mkv"],
+        ] {
+            let scan = TorrentScan::new("Example [1080p]", &paths, false, 0).await;
+            for _ in 0..2 {
+                assert!(matches!(
+                    scan.round().await.verdict,
+                    Verdict::Hold { reason, .. } if reason.contains("无法确认是不同集")
+                ));
+                assert!(!scan.store.finally_decided("release").unwrap());
+                assert!(!scan.store.claimed(101).unwrap());
+            }
+            assert_eq!(scan.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn held_torrent_list_is_cached_across_rounds() {
+        for paths in [vec!["Example [1080p].mp4"], vec!["NCOP.mp4", "Example.ass"]] {
+            let scan = TorrentScan::new("Example [1080p]", &paths, false, 0).await;
+            for _ in 0..2 {
+                assert!(matches!(scan.round().await.verdict, Verdict::Hold { .. }));
+                assert!(!scan.store.finally_decided("release").unwrap());
+            }
+            assert_eq!(scan.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_torrent_fetch_waits_and_retries_next_round() {
+        let scan = TorrentScan::new("Example [1080p]", &["Example - 01.mp4"], false, 3).await;
+        assert!(matches!(
+            scan.round().await.verdict,
+            Verdict::WaitDependency(_)
+        ));
+        assert!(!scan.store.finally_decided("release").unwrap());
+        assert_eq!(scan.requests(), 3);
+        assert!(matches!(
+            scan.round().await.verdict,
+            Verdict::Download { .. }
+        ));
+        assert_eq!(scan.requests(), 4);
+    }
+
+    #[tokio::test]
+    async fn numbered_or_prefiltered_title_does_not_fetch_torrent() {
+        for (title, download) in [("Example - 01 [1080p]", true), ("Example [合集]", false)] {
+            let scan = TorrentScan::new(title, &["Example [1080p].mp4"], false, 0).await;
+            let verdict = scan.round().await.verdict;
+            if download {
+                assert!(matches!(verdict, Verdict::Download { .. }));
+            } else {
+                assert!(matches!(verdict, Verdict::Skip(_)));
+            }
+            assert_eq!(scan.requests(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn shared_mikan_source_keeps_fetching_after_first_part_archived() {

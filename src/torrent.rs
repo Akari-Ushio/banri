@@ -222,6 +222,36 @@ pub fn is_video(path: &str) -> bool {
     )
 }
 
+/// RSS 回退只数正片。附带文件用独立标记识别，不能按子串过滤番名。
+pub(crate) fn is_episode_video(path: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static EXTRA_DIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:NCOP|NCED|OP|ED|Menu|PV|CM|预告|預告|特典|Sample)(?:s|[ _-]*[0-9]+)?|Extras|Bonus)$").unwrap()
+    });
+    static EXTRA_FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)(?: ^ | [\[\(【] | [\s_.-]+ )
+            (?:NCOP|NCED|OP|ED|Menu|PV|CM|预告|預告|特典|Sample)
+            (?:(?:[\s_.]*|-)[0-9]+)? [\]\)】]?
+            (?:[\s_.-]*(?:\[[^\]]*\]|\([^\)]*\)|【[^】]*】))* \s*$",
+        )
+        .unwrap()
+    });
+    if !is_video(path) {
+        return false;
+    }
+    let mut parts = path.rsplit('/');
+    let stem = parts
+        .next()
+        .unwrap_or_default()
+        .rsplit_once('.')
+        .map_or("", |(stem, _)| stem);
+    // 「Show OP - 01」中的带空格横线是集数分隔符，不算 OP 的编号。
+    !EXTRA_FILE.is_match(stem) && !parts.any(|dir| EXTRA_DIR.is_match(dir.trim()))
+}
+
 pub fn is_subtitle(path: &str) -> bool {
     matches!(ext(path).as_str(), "ass" | "ssa" | "srt" | "sup" | "vtt")
 }
@@ -229,6 +259,37 @@ pub fn is_subtitle(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episode_video_ignores_only_distinct_extra_markers() {
+        for path in [
+            "Show - NCOP01 [1080p].mp4",
+            "Example.NCOP01.mkv",
+            "Example.NCED.01.[1080p].mkv",
+            "NCED/creditless.mkv",
+            "Show [OP].mp4",
+            "Show [ED2].mp4",
+            "Menu.m2ts",
+            "PV1.mp4",
+            "CM/Show - 01.mp4",
+            "Show/预告.mp4",
+            "特典/making of.mp4",
+            "Sample.mp4",
+            "Show - 01.ass",
+        ] {
+            assert!(!is_episode_video(path), "{path}");
+        }
+        for path in [
+            "OP Brigade/Show - 01.mp4",
+            "EDENS ZERO - 01.mp4",
+            "Example.OPERA - 01.mp4",
+            "Show OP - 01.mp4",
+            "Special Menu - 01.mp4",
+            "PV River - 01.mp4",
+        ] {
+            assert!(is_episode_video(path), "{path}");
+        }
+    }
 
     #[test]
     fn single_file() {

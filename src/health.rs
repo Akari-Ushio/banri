@@ -75,7 +75,7 @@ impl std::fmt::Display for ParseFailure {
 }
 impl std::error::Error for ParseFailure {}
 
-fn classify(e: &anyhow::Error) -> Option<Failure> {
+pub(crate) fn classify(e: &anyhow::Error) -> Option<Failure> {
     let failure = |kind, summary: &str| {
         Some(Failure {
             kind,
