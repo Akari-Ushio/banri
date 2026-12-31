@@ -29,7 +29,7 @@
 ```sh
 docker run -d --name banri --restart unless-stopped \
   -p 7893:7893 \
-  -e TZ=CST-8 \
+  -e TZ=Asia/Shanghai \
   -v /path/to/banri-data:/data \
   -v /mnt/media/Anime:/media/Anime \
   akariushio/banri:latest
@@ -46,7 +46,7 @@ services:
     ports:
       - "7893:7893"
     environment:
-      - TZ=CST-8
+      - TZ=Asia/Shanghai
     volumes:
       - /path/to/banri-data:/data
       - /mnt/media/Anime:/media/Anime
@@ -54,7 +54,7 @@ services:
 
 打开 `http://<主机>:7893/` 在网页上配置 qBittorrent、订阅源和媒体库路径。qBittorrent 地址留空时为模拟推送（只算改名方案，不碰 qB）；若 qBittorrent 看到的路径与容器内不同，在设置页填写「qB 里的媒体库路径」。`latest` 跟随最新正式版，也可用 `v1.12.0` 这类 tag 锁定版本。
 
-> 时区说明：上方示例默认设为东八区（`TZ=CST-8`，北京时间）。镜像未内置 `tzdata`，不设 `TZ` 时默认按日本时间显示；如需其他时区可用 POSIX 格式（如 `JST-9`），或在 Linux 宿主机挂载 `-v /etc/localtime:/etc/localtime:ro`。
+> 时区说明：上方示例默认设为东八区（`TZ=Asia/Shanghai`，北京时间）。不设 `TZ` 时默认按日本时间显示；如需其他时区，填对应的 IANA 时区名（如 `Asia/Tokyo`、`Europe/London`）。
 
 ### 二进制下载
 
